@@ -28,11 +28,12 @@ import (
 	"io"
 	"math/rand"
 	"net"
-	"net/netip"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -348,7 +349,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 			fallthrough
 		case 3:
 			defer r.Body.Close()
-			return dualStream(targetConn, r.Body, w, r.Header.Get("Padding") != "")
+			defer overrideTunnelIdleTimeouts(r, w, connectIdleTimeout)()
+			return dualStream(ctx, targetConn, r.Body, w, r.Header.Get("Padding") != "")
 		}
 
 		panic("There was a check for http version, yet it's incorrect")
@@ -686,6 +688,11 @@ func serveHiddenPage(w http.ResponseWriter, authErr error) error {
 	return nil
 }
 
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
 // Hijacks the connection from ResponseWriter, writes the response and proxies data between targetConn
 // and hijacked connection.
 func serveHijack(w http.ResponseWriter, targetConn net.Conn, padding bool) error {
@@ -696,6 +703,10 @@ func serveHijack(w http.ResponseWriter, targetConn net.Conn, padding bool) error
 			fmt.Errorf("hijack failed: %v", err))
 	}
 	defer clientConn.Close()
+	// Clear any read/write deadlines left on the raw connection by the HTTP
+	// server (e.g., Caddy v2.11+'s IdleTimeoutWriter sets a write deadline
+	// during the pre-hijack Flush and does not clear it on HTTP/1.1).
+	_ = clientConn.SetDeadline(time.Time{})
 	// Read tunnel bytes through the hijacked buffered reader, including any
 	// bytes pre-fetched with the CONNECT request. Never forward them before
 	// Naive padding has been decoded.
@@ -704,7 +715,94 @@ func serveHijack(w http.ResponseWriter, targetConn net.Conn, padding bool) error
 			fmt.Errorf("failed to flush to client: %v", err))
 	}
 
-	return dualStream(targetConn, io.NopCloser(brw.Reader), clientConn, padding)
+	// After Hijack, net/http detaches clientConn from r.Context(); rely on
+	// clientConn's own EOF/read errors instead of r.Context() cancellation.
+	return dualStream(context.Background(), targetConn, readCloser{Reader: brw.Reader, Closer: clientConn}, clientConn, padding)
+}
+
+// Caddy v2.11+ wraps request bodies and response writers with 1-minute default
+// read_body_idle / write_idle timeouts. Bidirectional CONNECT tunnels (such as
+// large downloads with a silent uplink or long-lived interactive sessions) can
+// legitimately stay idle in one direction far longer than 1 minute.
+const connectIdleTimeout = 24 * time.Hour
+
+type idleReadTimeoutOverrider interface {
+	Override(timeout time.Duration, minRate int64) func()
+}
+
+type idleWriteTimeoutOverrider interface {
+	Override(timeout time.Duration, minRate int64, maxChunk int) func()
+}
+
+func findIdleReadOverrider(r io.Reader) idleReadTimeoutOverrider {
+	for depth := 0; r != nil && depth < 16; depth++ {
+		if ov, ok := r.(idleReadTimeoutOverrider); ok {
+			return ov
+		}
+		switch u := r.(type) {
+		case interface{ Unwrap() io.ReadCloser }:
+			r = u.Unwrap()
+			continue
+		case interface{ Unwrap() io.Reader }:
+			r = u.Unwrap()
+			continue
+		}
+		// Caddy's access-log lengthReader wraps IdleTimeoutReader in an
+		// exported Source field without an Unwrap method.
+		rv := reflect.ValueOf(r)
+		if rv.Kind() == reflect.Ptr && !rv.IsNil() {
+			rv = rv.Elem()
+		}
+		if rv.Kind() == reflect.Struct {
+			if src := rv.FieldByName("Source"); src.IsValid() && src.CanInterface() {
+				if next, ok := src.Interface().(io.Reader); ok && next != nil {
+					r = next
+					continue
+				}
+			}
+		}
+		break
+	}
+	return nil
+}
+
+func findIdleWriteOverrider(w http.ResponseWriter) idleWriteTimeoutOverrider {
+	for depth := 0; w != nil && depth < 16; depth++ {
+		if ov, ok := w.(idleWriteTimeoutOverrider); ok {
+			return ov
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		w = u.Unwrap()
+	}
+	return nil
+}
+
+// overrideTunnelIdleTimeouts relaxes Caddy v2.11+'s per-request read_body_idle
+// and write_idle wrappers for established CONNECT tunnels while preserving any
+// explicit server-wide hard deadlines. Using structural interfaces keeps the
+// module compatible with both older Caddy v2 (without IdleTimeoutReader) and
+// Caddy v2.11+.
+func overrideTunnelIdleTimeouts(r *http.Request, w http.ResponseWriter, timeout time.Duration) func() {
+	var restoreRead, restoreWrite func()
+	if r != nil && r.Body != nil {
+		if ov := findIdleReadOverrider(r.Body); ov != nil {
+			restoreRead = ov.Override(timeout, 0)
+		}
+	}
+	if ov := findIdleWriteOverrider(w); ov != nil {
+		restoreWrite = ov.Override(timeout, 0, 0)
+	}
+	return func() {
+		if restoreWrite != nil {
+			restoreWrite()
+		}
+		if restoreRead != nil {
+			restoreRead()
+		}
+	}
 }
 
 const (
@@ -714,10 +812,37 @@ const (
 	NumFirstPaddings = 8
 )
 
-// Copies data target->clientReader and clientWriter->target, and flushes as needed
-// Returns when clientWriter-> target stream is done.
-// Caddy should finish writing target -> clientReader.
-func dualStream(target net.Conn, clientReader io.ReadCloser, clientWriter io.Writer, padding bool) error {
+// Copies data target->clientWriter and clientReader->target, and flushes as needed.
+// Cancels and tears down both directions if ctx is canceled or clientReader fails
+// abnormally, while preserving clean TCP half-close on EOF. Waits for both copy
+// goroutines to finish before returning so pooled buffers and streams do not leak.
+func dualStream(ctx context.Context, target net.Conn, clientReader io.ReadCloser, clientWriter io.Writer, padding bool) error {
+	var (
+		closeTargetOnce sync.Once
+		closeReaderOnce sync.Once
+	)
+	closeTarget := func() {
+		closeTargetOnce.Do(func() {
+			_ = target.Close()
+		})
+	}
+	closeClientReader := func() {
+		if clientReader == nil {
+			return
+		}
+		closeReaderOnce.Do(func() {
+			_ = clientReader.Close()
+		})
+	}
+
+	if ctx != nil {
+		stopWatch := context.AfterFunc(ctx, func() {
+			closeTarget()
+			closeClientReader()
+		})
+		defer stopWatch()
+	}
+
 	stream := func(w io.Writer, r io.Reader, paddingType int) error {
 		// copy bytes from r to w
 		bufPtr := bufferPool.Get().(*[]byte)
@@ -726,17 +851,35 @@ func dualStream(target net.Conn, clientReader io.ReadCloser, clientWriter io.Wri
 		_, _err := flushingIoCopy(w, r, buf, paddingType)
 		bufferPool.Put(bufPtr)
 
-		if cw, ok := w.(closeWriter); ok {
-			_ = cw.CloseWrite()
+		if _err == nil {
+			if cw, ok := w.(closeWriter); ok {
+				_ = cw.CloseWrite()
+			}
 		}
 		return _err
 	}
+
+	upPadding, downPadding := NoPadding, NoPadding
 	if padding {
-		go stream(target, clientReader, RemovePadding)
-		return stream(clientWriter, target, AddPadding)
+		upPadding, downPadding = RemovePadding, AddPadding
 	}
-	go stream(target, clientReader, NoPadding) //nolint: errcheck
-	return stream(clientWriter, target, NoPadding)
+
+	uplinkDone := make(chan struct{})
+	go func() {
+		defer close(uplinkDone)
+		if upErr := stream(target, clientReader, upPadding); upErr != nil {
+			// Abnormal client termination (e.g. RST_STREAM, broken TCP, malformed
+			// Naive padding): wake the downlink reader instead of leaving a zombie
+			// tunnel holding the HTTP/2 stream slot, FD, and pooled buffer.
+			closeTarget()
+		}
+	}()
+
+	downErr := stream(clientWriter, target, downPadding)
+	closeClientReader()
+	closeTarget()
+	<-uplinkDone
+	return downErr
 }
 
 type closeWriter interface {
