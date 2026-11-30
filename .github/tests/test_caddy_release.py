@@ -251,5 +251,75 @@ class CaddyHTTP2PatchTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
 
 
+class CaddyRSTGuardPatchTests(unittest.TestCase):
+    build_script = Path(__file__).parents[1] / "scripts/build-caddy.sh"
+
+    sample_listen_unix = (
+        "package caddy\n\n"
+        "func reusePort(network, address string, conn syscall.RawConn) error {\n"
+        "\tif IsUnixNetwork(network) {\n"
+        "\t\treturn nil\n"
+        "\t}\n"
+        "\treturn conn.Control(func(descriptor uintptr) {\n"
+        "\t\tif err := unix.SetsockoptInt(int(descriptor), unix.SOL_SOCKET, unixSOREUSEPORT, 1); err != nil {\n"
+        "\t\t\tLog().Error(\"setting SO_REUSEPORT\", zap.Error(err))\n"
+        "\t\t}\n"
+        "\t})\n"
+        "}\n"
+    )
+
+    def run_patch(self, listen_unix_source: str):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            listen_unix = root / "listen_unix.go"
+            listen_unix.write_text(listen_unix_source)
+            proc = subprocess.run(
+                ["bash", "-c", 'source "$1" && patch_caddy_rst_guard "$2"', "_", str(self.build_script), str(root)],
+                capture_output=True,
+                text=True,
+            )
+            files = {
+                "listen_unix.go": listen_unix.read_text(),
+                "rst_guard_linux.go": (root / "rst_guard_linux.go").read_text()
+                if (root / "rst_guard_linux.go").exists()
+                else None,
+                "rst_guard_other.go": (root / "rst_guard_other.go").read_text()
+                if (root / "rst_guard_other.go").exists()
+                else None,
+            }
+            return proc, files
+
+    def test_patches_reuse_port_and_generates_rst_guard_files(self):
+        proc, files = self.run_patch(self.sample_listen_unix)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("\treturn conn.Control(func(descriptor uintptr) {\n\t\tattachRSTGuard(network, address, descriptor)\n", files["listen_unix.go"])
+        self.assertIsNotNone(files["rst_guard_linux.go"])
+        self.assertIn("SO_ATTACH_FILTER", files["rst_guard_linux.go"])
+        self.assertIn('case "tcp", "tcp4", "tcp6":', files["rst_guard_linux.go"])
+        self.assertIsNotNone(files["rst_guard_other.go"])
+        self.assertIn("func attachRSTGuard(string, string, uintptr) {}", files["rst_guard_other.go"])
+
+    def test_ignores_conn_control_outside_reuse_port(self):
+        extra = (
+            "package caddy\n\n"
+            "func other(conn syscall.RawConn) error {\n"
+            "\treturn conn.Control(func(descriptor uintptr) {\n"
+            "\t})\n"
+            "}\n\n"
+            + self.sample_listen_unix.split("package caddy\n\n", 1)[1]
+        )
+        proc, files = self.run_patch(extra)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(files["listen_unix.go"].count("attachRSTGuard(network, address, descriptor)"), 1)
+
+    def test_rejects_missing_or_multiple_matches(self):
+        proc, _ = self.run_patch("package caddy\nfunc reusePort(network, address string, conn syscall.RawConn) error { return nil }\n")
+        self.assertNotEqual(proc.returncode, 0)
+
+        duplicated = self.sample_listen_unix + "\n" + self.sample_listen_unix.split("package caddy\n\n", 1)[1]
+        proc, _ = self.run_patch(duplicated)
+        self.assertNotEqual(proc.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

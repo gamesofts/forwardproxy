@@ -24,6 +24,22 @@ We are also seeking experienced maintainers who have experience with these kinds
 - Optional probe resistance
 - PAC file
 - Naive-compatible SagerNet UDP over TCP (UoT v1 and v2)
+- Default-on Linux socket-level TCP `RST+ACK` guard in built Caddy binaries
+
+## Default-on TCP RST+ACK guard (Linux)
+
+Caddy binaries built via `.github/scripts/build-caddy.sh` (including GitHub
+Releases) automatically attach a Linux classic BPF socket filter
+(`SO_ATTACH_FILTER`) to every TCP listening socket Caddy opens (and accepted
+child sockets inherit it via `sk_clone_lock`). It drops forged, optionless,
+zero-payload TCP `RST+ACK` segments (`skb->len == 20` and
+`tcp flags & (RST|ACK) == (RST|ACK)`) before the kernel TCP state machine resets
+established connections.
+
+No Caddyfile configuration or port setting is needed—it automatically follows
+whichever TCP port(s) Caddy listens on, skips UDP/QUIC and Unix sockets, needs
+no `CAP_NET_ADMIN` privilege on standard Linux hosts, and fails open with a
+single warning log if the environment blocks `SO_ATTACH_FILTER`.
 
 ## UDP over TCP with Naive
 
